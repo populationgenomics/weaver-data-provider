@@ -8,7 +8,8 @@ correct as what it is told about each transcript. hgvs-weaver-data is what tells
 
 - **a builder** (`weaver-data-build`) that turns a publisher's annotation release and assembly into files on local disk,
   and
-- **a reader** that serves those files, from local disk or `gs://`, as weaver's `DataProvider`.
+- **a reader** that serves those files, from local disk, `gs://` or file access the caller supplies, as weaver's
+  `DataProvider`.
 
 ```
 publisher's release ──build──▶ store + genome ──read──▶ DataProvider ──▶ weaver
