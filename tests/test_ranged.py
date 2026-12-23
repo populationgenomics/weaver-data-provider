@@ -7,9 +7,12 @@ NC_000099.1 from 100 to 211, 0-based, with the protein NP_000001.1; REV's is NM_
 
 from __future__ import annotations
 
+import concurrent.futures
 import pathlib
+import struct
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
 
 import bagz
@@ -241,6 +244,45 @@ def test_a_read_that_gives_other_bytes_at_any_step_is_an_error(
             ask(_provider(built, _LocalFiles(change)))
 
 
+def _an_error(step: int, content: bytes) -> bytes:
+    raise ConnectionError(f'read {step} failed')
+
+
+@pytest.mark.parametrize(
+    'change',
+    [_an_error, lambda _, content: content[:-1], lambda _, content: bytes(len(content))],
+    ids=['an error', 'a byte short', 'zeros'],
+)
+@pytest.mark.parametrize(
+    'ask',
+    [
+        pytest.param(lambda m, p: m.g_to_c_all(weaver.parse(f'{testing.CHROM}:g.105A>G'), p), id='g_to_c_all'),
+        pytest.param(lambda m, _: m.normalize_variant(weaver.parse('NM_000001.1:c.2A>G')), id='normalize_variant'),
+        pytest.param(lambda m, _: m.c_to_g(weaver.parse('NM_000001.1:c.2A>G')), id='c_to_g'),
+        pytest.param(lambda m, _: m.c_to_p(weaver.parse('NM_000001.1:c.2A>G')), id='c_to_p'),
+        pytest.param(lambda m, _: m.vrs_id(weaver.parse('NM_000001.1:c.2A>G')), id='vrs_id'),
+    ],
+)
+def test_a_wrong_read_at_any_step_of_a_call_of_weaver_is_raised(
+    built: testing.Reference,
+    ask: Callable[[weaver.VariantMapper, provider_mod.BundleProvider], object],
+    change: Callable[[int, bytes], bytes],
+) -> None:
+    def called(files: _LocalFiles) -> None:
+        provider = _provider(built, files)
+        with provider_mod.raising_failures():
+            ask(weaver.VariantMapper(provider, refget=provider), provider)
+
+    working = _LocalFiles()
+    called(working)
+    steps = range(2, len(working.reads))  # after the two of the open
+    assert steps
+    for wrong in steps:
+        files = _LocalFiles(lambda step, content, wrong=wrong: change(step, content) if step == wrong else content)
+        with pytest.raises((ConnectionError, store_mod.StoreError, genome_mod.GenomeError)):
+            called(files)
+
+
 def _rewrite(path: pathlib.Path, records: Sequence[bytes]) -> None:
     path.unlink()
     with bagz.Writer(str(path), bagz.Writer.Options(compression=bagz.CompressionZstd())) as writer:
@@ -337,15 +379,111 @@ def test_a_key_table_whose_arrays_are_cut_is_refused(built: testing.Reference, f
         store.by_symbol('FWD')
 
 
-def test_an_interval_table_whose_arrays_are_cut_is_refused(built: testing.Reference) -> None:
+def _uint32s(*values: int) -> bytes:
+    return struct.pack(f'<{len(values)}I', *values)
+
+
+@pytest.mark.parametrize(
+    ('damaged', 'refusal'),
+    [
+        # Written whole the table is b'NM_000001.1NM_000002.1', offsets 0, 11, 22, records 0, 1, offsets 0, 1, 2.
+        pytest.param({'records': _uint32s(0)}, 'offsets from 0 to 2 over 1 values', id='a record number short'),
+        pytest.param({'keys': b'NM_000001.1NM_000002.'}, 'offsets from 0 to 22 over 21 values', id='a letter short'),
+        pytest.param({'key_offsets': _uint32s(1, 11, 22)}, 'offsets from 1 to 22', id='keys from the second letter'),
+        pytest.param({'record_offsets': _uint32s(1, 1, 2)}, 'offsets from 1 to 2', id='records from the second'),
+        pytest.param({'key_offsets': _uint32s(0, 99, 22)}, 'an offset does not ascend', id='key offsets out of order'),
+        pytest.param({'record_offsets': _uint32s(0, 2, 2)}, 'an offset does not ascend', id='a key of no record'),
+        pytest.param({'keys': b'NM_000003.1NM_000002.1'}, 'the keys do not ascend', id='keys out of order'),
+        pytest.param({'keys': b'NM_000002.1NM_000002.1'}, 'the keys do not ascend', id='a key twice'),
+        pytest.param({'records': _uint32s(0, 2)}, 'a record number is not below 2', id='a record the store lacks'),
+    ],
+)
+def test_a_damaged_key_table_is_refused_and_never_answers(
+    built: testing.Reference, damaged: dict[str, bytes], refusal: str
+) -> None:
+    path = pathlib.Path(built.store.root) / store_mod.KEYS
+    tables = [index_pb2.KeyTable.FromString(bytes(raw)) for raw in bagz.Reader(str(path))]
+    for field, content in damaged.items():
+        setattr(tables[1], field, content)
+    _rewrite(path, [table.SerializeToString() for table in tables])
+    store = store_mod.BundleStore(built.store.root, files=_LocalFiles())
+    for _ in range(2):  # a refused table is not kept
+        with pytest.raises(store_mod.StoreError, match=f'the accession table is not a key table .*{refusal}'):
+            store.holds_transcript('NM_000009.1')
+
+
+@pytest.mark.parametrize(
+    ('damaged', 'refusal'),
+    [
+        pytest.param({'end_inclusive': [211]}, 'the interval arrays are inconsistent', id='an end short'),
+        pytest.param({'start': [101, 100]}, 'the starts of the intervals do not ascend', id='starts out of order'),
+        pytest.param({'end_inclusive': [99, 5000]}, 'an interval ends before it starts', id='an end before its start'),
+        pytest.param({'record': [0, 2]}, 'a record number is not below 2', id='a record the store lacks'),
+    ],
+)
+def test_a_damaged_interval_table_is_refused_and_never_answers(
+    built: testing.Reference, damaged: dict[str, list[int]], refusal: str
+) -> None:
     path = pathlib.Path(built.store.root) / store_mod.INTERVALS
     (raw,) = bagz.Reader(str(path))
     table = index_pb2.ChromosomeIntervals.FromString(bytes(raw))
-    del table.end_inclusive[-1]
+    for field, values in damaged.items():
+        del getattr(table, field)[:]
+        getattr(table, field).extend(values)
     _rewrite(path, [table.SerializeToString()])
     store = store_mod.BundleStore(built.store.root, files=_LocalFiles())
-    with pytest.raises(store_mod.StoreError, match='interval arrays are inconsistent'):
+    for _ in range(2):  # a refused table is not kept
+        with pytest.raises(store_mod.StoreError, match=refusal):
+            store.overlapping(testing.CHROM, 0)
+
+
+def test_two_interval_tables_of_one_chromosome_are_refused(built: testing.Reference) -> None:
+    path = pathlib.Path(built.store.root) / store_mod.INTERVALS
+    (raw,) = bagz.Reader(str(path))
+    _rewrite(path, [bytes(raw), bytes(raw)])
+    store = store_mod.BundleStore(built.store.root, files=_LocalFiles())
+    with pytest.raises(store_mod.StoreError, match=r'holds two tables of NC_000099\.1'):
         store.overlapping(testing.CHROM, 105)
+
+
+class _OverlappingReads(_LocalFiles):
+    """Holds the first read of one file until a second read of the file begins, or half a second passes."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.first_read = threading.Event()
+        self.overlapped = threading.Event()
+        self._name = name
+
+    def tail(self, path: str, length: int) -> tuple[bytes, int]:
+        if pathlib.Path(path).name == self._name:
+            if self.first_read.is_set():
+                self.overlapped.set()
+            else:
+                self.first_read.set()
+                self.overlapped.wait(timeout=0.5)
+        return super().tail(path, length)
+
+
+@pytest.mark.parametrize(
+    ('name', 'ask'),
+    [
+        pytest.param('keys.bagz', lambda store: store.holds_transcript('NM_000001.1'), id='key tables'),
+        pytest.param('intervals.bagz', lambda store: len(store.overlapping(testing.CHROM, 105)) == 1, id='intervals'),
+    ],
+)
+def test_threads_that_need_a_table_together_read_it_once(
+    built: testing.Reference, name: str, ask: Callable[[store_mod.BundleStore], bool]
+) -> None:
+    files = _OverlappingReads(name)
+    store = store_mod.BundleStore(built.store.root, files=files)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        first = pool.submit(ask, store)
+        assert files.first_read.wait(timeout=10)
+        second = pool.submit(ask, store)
+        assert first.result()
+        assert second.result()
+    assert not files.overlapped.is_set()
 
 
 @pytest.mark.parametrize(
@@ -440,6 +578,42 @@ def test_readers_sharing_a_cache_are_not_given_each_others_records(built: testin
     genome = genome_mod.Genome(built.genome.root, cache=shared)
     assert [bundle.gene.symbol for bundle in store.bundles([0])] == ['FWD']
     assert genome.fetch(testing.CHROM, 0, 4) == 'ACGT'
+
+
+@pytest.mark.parametrize(
+    ('open_both', 'refusal'),
+    [
+        pytest.param(
+            lambda built, shared: store_mod.BundleStore(built.store.root, cache=shared, cache_size=4096),
+            'cache_size bounds a cache of the reader',
+            id='store',
+        ),
+        pytest.param(
+            lambda built, shared: genome_mod.Genome(built.genome.root, cache=shared, cache_blocks=256),
+            'cache_blocks bounds a cache of the reader',
+            id='genome',
+        ),
+    ],
+)
+def test_a_shared_cache_with_a_bound_of_the_readers_own_is_refused(
+    built: testing.Reference, open_both: Callable[[testing.Reference, cache.RecordCache], object], refusal: str
+) -> None:
+    with pytest.raises(ValueError, match=refusal):
+        open_both(built, cache.RecordCache(max_records=100))
+
+
+@pytest.mark.parametrize(
+    'open_none',
+    [
+        pytest.param(lambda built: store_mod.BundleStore(built.store.root, cache_size=0), id='store'),
+        pytest.param(lambda built: genome_mod.Genome(built.genome.root, cache_blocks=0), id='genome'),
+    ],
+)
+def test_a_cache_of_no_records_is_refused(
+    built: testing.Reference, open_none: Callable[[testing.Reference], object]
+) -> None:
+    with pytest.raises(ValueError, match='must be at least 1'):
+        open_none(built)
 
 
 def test_a_cache_without_a_bound_is_refused() -> None:

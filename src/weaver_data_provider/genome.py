@@ -52,7 +52,7 @@ class Genome:
         self,
         root: str,
         *,
-        cache_blocks: int = 256,
+        cache_blocks: int | None = None,
         storage_client: storage.Client | None = None,
         files: ranged.RangedFiles | None = None,
         cache: cache_mod.RecordCache | None = None,
@@ -61,21 +61,25 @@ class Genome:
 
         Args:
             root: The genome's directory or `gs://` prefix.
-            cache_blocks: Decoded blocks kept, least recently used evicted first.
+            cache_blocks: Decoded blocks kept, least recently used evicted first; 256 when neither this nor
+                `cache` is given.
             storage_client: A `google.cloud.storage.Client`, used on `gs://` only, to read the blocks
                 file's recorded digest. When omitted, the open makes one and closes it.
             files: The caller's access to the genome's files, in place of reading `root` through bagz. The open
                 then reads the catalogue alone, and the first slice reads the blocks' offsets and checks their
                 count. A slice raises `GenomeError` for a file that is not what the catalogue says, and what
-                `files` raises for a read that fails.
-            cache: A cache shared with other stores and genomes, in place of one of `cache_blocks` blocks.
+                `files` raises for a read that fails. A block is held to its number of bases, so other bases
+                in their place show only in the file's crc32c, which `files` states or the caller has compared.
+            cache: A cache shared with other stores and genomes, in place of the genome's own; not together
+                with `cache_blocks`.
 
         Raises:
             GenomeError: If the catalogue's format version is unknown, or the blocks file's digest or
                 block count disagrees with the catalogue.
+            ValueError: If `cache_blocks` is below 1, or given together with `cache`.
         """
-        if cache_blocks < 1:
-            raise ValueError('cache_blocks must be at least 1')
+        self._cache = cache_mod._own_or_shared(cache, 'cache_blocks', cache_blocks, default=256)
+        self._owner = object()  # names this reader in a shared cache, without keeping it alive there
         self.root = root.rstrip('/')
         self.catalogue = catalogue = read_catalogue(self.root, files=files)
         self.assembly = catalogue.assembly
@@ -100,9 +104,6 @@ class Genome:
         self._blocks = _files.open_counted([(path, total)], files, GenomeError)
         if len(self._blocks) != total:
             raise GenomeError(f'{path}: holds {len(self._blocks)} blocks, the catalogue implies {total}')
-
-        self._cache = cache if cache is not None else cache_mod.RecordCache(max_records=cache_blocks)
-        self._owner = object()  # names this reader in a shared cache, without keeping it alive there
 
     @property
     def names(self) -> list[str]:

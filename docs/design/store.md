@@ -226,8 +226,22 @@ Such a process is often short-lived and pays for every request, so three things 
 - A table that arrives late can fail late. A read that fails is raised by the lookup that made it, and no table is kept
   until it has been read and checked whole, so a failure is never answered as a key the store does not hold.
 - Where the access knows no crc32c, no file is checked whole. Each bundle is then held to the refget digests it states
-  for its sequences, and to the key or placement it was found by. A block of the genome is held to its length only, so
-  the bases rest on the caller's own check of the file against the digest in the catalogue.
+  for its sequences, and to the key or placement it was found by. A table is held to its structure: offsets that fit its
+  arrays, keys and interval starts in order, record numbers the store has. A table that fails is an error for every
+  lookup that needs it.
+
+Two kinds of damage get past these checks, and only a file's crc32c shows them. A block of the genome is held to its
+length, so other bases in their place are served. And a table can be wrong and well formed: if one letter of a key
+changes and the key still sorts between its neighbours, the store answers that it does not hold the original. A caller
+whose access states no crc32c compares the files with the digests in the manifest and the catalogue itself.
+
+**A failed read can disappear inside weaver.** weaver turns whatever its provider raises into a `DataProviderError`,
+which is also its error for an accession that is not in the reference data, and `g_to_c_all`, which projects a variant
+onto every transcript over it, leaves out a transcript it could not read. One dropped connection then looks like one
+transcript fewer. The provider sees each failure before weaver does, so `raising_failures` in
+[`provider.py`](../../src/weaver_data_provider/provider.py) wraps a call of weaver and raises the first failure at its
+end. It covers one block and keeps nothing afterwards, because a service that runs for weeks should outlive one lost
+connection. A `gs://` read has the same property and the same remedy.
 
 **A reader opens a range of format versions, and the range narrows only in a major release.** A store is stamped with
 the lowest version that reads it correctly, never below the oldest the builder's own package supports; a reader opens

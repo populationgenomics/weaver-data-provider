@@ -178,7 +178,7 @@ def _index_bundle(
 ) -> None:
     """Key one bundle under its symbols, accessions, proteins and digests, and place its alignments."""
     for kind, table in tables.items():
-        for key in store_mod.keys(kind, bundle):
+        for key in store_mod._index_keys(kind, bundle):
             table.add(key, [record])
     for transcript in bundle.transcripts:
         for alignment in transcript.alignments:
@@ -188,7 +188,7 @@ def _index_bundle(
                     f'{transcript.accession}.{transcript.version}: aligned on '
                     f'{name(alignment.assembly)} in a store on {name(assembly)}'
                 )
-            intervals[alignment.chromosome].append((*store_mod.placement(alignment), record))
+            intervals[alignment.chromosome].append((*store_mod._placed_span(alignment), record))
 
 
 def _write_tables(

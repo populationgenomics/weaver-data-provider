@@ -8,8 +8,9 @@ then an in-memory search and one ranged read.
 
 Over a caller's `RangedFiles` an open reads the manifest alone. Each key table, the interval tables and
 each shard's record offsets are read by the first lookup that needs them, so a process that asks for one
-transcript does not pay for the tables it never searches. A bundle is held to the digests it states for its
-sequences and to the key or the placement that found it, since nothing has read the shard whole.
+transcript does not pay for the tables it never searches. Nothing has compared these files with a digest, so
+a table is held to its structure (`BundleStore` says how far that goes), and a bundle to the digests it states
+for its sequences and to the key or the placement that found it.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import array
 import bisect
 import itertools
+import operator
 import re
 import threading
 from collections.abc import Callable, Sequence
@@ -51,7 +53,7 @@ def symbol_key(symbol: str) -> str:
     return _NOT_SYMBOL.sub('', symbol.upper())
 
 
-def keys(kind: str, bundle: bundle_pb2.GeneBundle) -> set[bytes]:
+def _index_keys(kind: str, bundle: bundle_pb2.GeneBundle) -> set[bytes]:
     """The keys of one kind that a store files a bundle under."""
     if kind == SYMBOL:
         gene = bundle.gene
@@ -66,7 +68,7 @@ def keys(kind: str, bundle: bundle_pb2.GeneBundle) -> set[bytes]:
     raise ValueError(f'{kind!r} is not a kind of key; a store has {KINDS}')
 
 
-def placement(alignment: bundle_pb2.Alignment) -> tuple[int, int]:
+def _placed_span(alignment: bundle_pb2.Alignment) -> tuple[int, int]:
     """The first and last base, 0-based, that a store's interval tables file an alignment over."""
     exons = alignment.exons
     return min(e.genome_start for e in exons), max(e.genome_end_inclusive for e in exons)
@@ -104,8 +106,17 @@ class _Intervals:
         self.ends = array.array('I', table.end_inclusive)
         self.records = array.array('I', table.record)
         if not len(self.starts) == len(self.ends) == len(self.records):
-            raise ValueError(f'{table.chromosome}: the interval arrays are inconsistent')
+            raise ValueError('the interval arrays are inconsistent')
         self.max_end_so_far = array.array('I', itertools.accumulate(self.ends, max))
+
+    def check(self, bundles: int) -> None:
+        """Hold the table to what the builder writes: a query of one that is not so can miss a placement."""
+        if not all(itertools.starmap(operator.le, itertools.pairwise(self.starts))):
+            raise ValueError('the starts of the intervals do not ascend')
+        if not all(map(operator.le, self.starts, self.ends)):
+            raise ValueError('an interval ends before it starts')
+        if max(self.records, default=0) >= max(bundles, 1):
+            raise ValueError(f'a record number is not below {bundles}')
 
     def overlapping(self, start: int, end: int) -> list[tuple[int, int, int]]:
         """Record, first and last base of the placements overlapping the 0-based closed interval [start, end]."""
@@ -121,7 +132,7 @@ class BundleStore:
         self,
         root: str,
         *,
-        cache_size: int = 4096,
+        cache_size: int | None = None,
         storage_client: storage.Client | None = None,
         files: ranged.RangedFiles | None = None,
         cache: cache_mod.RecordCache | None = None,
@@ -130,26 +141,33 @@ class BundleStore:
 
         Args:
             root: The store's directory or `gs://` prefix.
-            cache_size: Bundles kept decoded, by record number.
+            cache_size: Bundles kept decoded, by record number; 4096 when neither this nor `cache` is given.
             storage_client: A `google.cloud.storage.Client`, used on `gs://` only, to read each shard's and
                 index file's recorded crc32c. When omitted, the open makes one for all of them and closes it.
             files: The caller's access to the store's files, in place of reading `root` through bagz. The tables
                 and the shards' offsets are then read, and checked, by the first lookup that needs them. A
                 lookup raises `StoreError` for a file that is not what the manifest and the tables say, and
-                what `files` raises for a read that fails; it never answers that a key is absent.
-            cache: A cache shared with other stores and genomes, in place of one of `cache_size` bundles.
+                what `files` raises for a read that fails, and neither is ever answered as an absent key. A table
+                is checked for its structure: offsets that fit its arrays, keys and starts in order, record
+                numbers the store has. Damage that keeps the structure, a changed letter in a key that still
+                sorts between its neighbours, say, passes, and a key the store holds can then be answered as
+                absent. Only the file's crc32c rules that out, which `files` states or the caller has compared.
+            cache: A cache shared with other stores and genomes, in place of the store's own; not together with
+                `cache_size`.
 
         Raises:
             StoreError: If the manifest's format version is unknown, or a shard's or index file's
                 digest, or the record count, disagrees with the manifest.
+            ValueError: If `cache_size` is below 1, or given together with `cache`.
         """
-        if cache_size < 1:
-            raise ValueError('cache_size must be at least 1')
+        # Serialized, so no caller holds a message another caller is also given.
+        self._cache = cache_mod._own_or_shared(cache, 'cache_size', cache_size, default=4096)
+        self._owner = object()  # names this reader in a shared cache, without keeping it alive there
         self.root = root.rstrip('/')
         self.manifest = read_manifest(self.root, files=files)
         self.assembly = self.manifest.assembly
 
-        self._holds_bundles_to_keys = files is not None
+        self._checks_contents = files is not None
         paths = [_files.join(self.root, shard.path) for shard in self.manifest.shards]
         with _files.digests(self.root, storage_client, files) as crc32c_of:
             for shard, path in zip(self.manifest.shards, paths, strict=True):
@@ -167,10 +185,6 @@ class BundleStore:
         if len(self._bundles) != expected:
             raise StoreError(f'{self.root}: shards hold {len(self._bundles)} records, the manifest {expected}')
         self._shard_ends = list(itertools.accumulate(shard.records for shard in self.manifest.shards))
-
-        # Serialized, so no caller holds a message another caller is also given.
-        self._cache = cache if cache is not None else cache_mod.RecordCache(max_records=cache_size)
-        self._owner = object()  # names this reader in a shared cache, without keeping it alive there
 
         self._files = files
         self._tables: dict[str, keytable.KeyTable] = {}
@@ -201,6 +215,8 @@ class BundleStore:
                     raise StoreError(f'{self.root}: {KEYS} holds two {message.kind} tables')
                 try:
                     table = keytable.KeyTable(message)
+                    if self._checks_contents:
+                        table.check(len(self))
                 except (TypeError, ValueError) as error:  # TypeError: an array of no whole number of uint32
                     raise StoreError(f'{path}: the {message.kind} table is not a key table ({error})') from error
                 self._tables[message.kind] = table
@@ -222,10 +238,15 @@ class BundleStore:
                         raise StoreError(
                             f'{self.root}: an interval table on {table.assembly} in a store on {self.assembly}'
                         )
+                    if table.chromosome in tables:
+                        raise StoreError(f'{self.root}: {INTERVALS} holds two tables of {table.chromosome}')
                     try:
-                        tables[table.chromosome] = _Intervals(table)
+                        intervals = _Intervals(table)
+                        if self._checks_contents:
+                            intervals.check(len(self))
                     except ValueError as error:
-                        raise StoreError(f'{path}: {error}') from error
+                        raise StoreError(f'{path}: {table.chromosome}: {error}') from error
+                    tables[table.chromosome] = intervals
                 self._intervals = tables
             return self._intervals
 
@@ -248,7 +269,7 @@ class BundleStore:
 
     def _read_bundles(self, records: Sequence[int]) -> list[bytes]:
         read = [bytes(raw) for raw in self._bundles.read_indices(records)]
-        if self._holds_bundles_to_keys:
+        if self._checks_contents:
             for record, raw in zip(records, read, strict=True):
                 bundle = _files.parse(bundle_pb2.GeneBundle, raw, f'{self.root}: record {record}', StoreError)
                 for sequence in bundle.sequences:
@@ -259,9 +280,9 @@ class BundleStore:
     def _found(self, kind: str, records: Sequence[int], asked: Callable[[bytes], bool]) -> list[bundle_pb2.GeneBundle]:
         """The bundles that the table of a kind gives for the keys `asked` accepts."""
         bundles = self.bundles(records)
-        if self._holds_bundles_to_keys:
+        if self._checks_contents:
             for record, bundle in zip(records, bundles, strict=True):
-                if not any(asked(key) for key in keys(kind, bundle)):
+                if not any(asked(key) for key in _index_keys(kind, bundle)):
                     raise StoreError(f'{self.root}: record {record} holds no {kind} key it is indexed under')
         return bundles
 
@@ -323,9 +344,9 @@ class BundleStore:
         placed = table.overlapping(start, end)
         found = dict.fromkeys(record for record, _, _ in placed)
         bundles = self.bundles(list(found))
-        if self._holds_bundles_to_keys:
+        if self._checks_contents:
             held = {
-                (record, *placement(alignment))
+                (record, *_placed_span(alignment))
                 for record, bundle in zip(found, bundles, strict=True)
                 for transcript in bundle.transcripts
                 for alignment in transcript.alignments

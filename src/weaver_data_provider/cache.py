@@ -52,3 +52,18 @@ class RecordCache:
     def _over(self) -> bool:
         over_records = self._max_records is not None and len(self._records) > self._max_records
         return over_records or (self._max_bytes is not None and self._bytes > self._max_bytes)
+
+
+def _own_or_shared(shared: RecordCache | None, name: str, size: int | None, *, default: int) -> RecordCache:
+    """The cache a reader was given, or one of its own of `size` records, the caller's argument `name`.
+
+    Raises:
+        ValueError: If both are given, or `size` is below 1.
+    """
+    if shared is not None:
+        if size is not None:
+            raise ValueError(f"{name} bounds a cache of the reader's own; give it or a cache, not both")
+        return shared
+    if size is not None and size < 1:
+        raise ValueError(f'{name} must be at least 1')
+    return RecordCache(max_records=default if size is None else size)

@@ -11,10 +11,21 @@ from __future__ import annotations
 import array
 import bisect
 import collections
+import itertools
+import operator
 import sys
 from collections.abc import Iterable
+from typing import Protocol, Self
 
 from weaver_data_provider.v1 import index_pb2
+
+
+class _Ordered(Protocol):
+    def __lt__(self, other: Self, /) -> bool: ...
+
+
+def _ascends(values: Iterable[_Ordered]) -> bool:
+    return all(itertools.starmap(operator.lt, itertools.pairwise(values)))
 
 
 def _uint32s(values: Iterable[int]) -> bytes:
@@ -67,6 +78,25 @@ class KeyTable:
         self._record_offsets = memoryview(message.record_offsets).cast('I')
         if len(self._key_offsets) != len(self._record_offsets) or len(self._key_offsets) == 0:
             raise ValueError(f'{self.kind}: offset arrays are inconsistent')
+        for offsets, values in ((self._key_offsets, self._keys), (self._record_offsets, self._records)):
+            if offsets[0] != 0 or offsets[-1] != len(values):
+                raise ValueError(f'{self.kind}: offsets from {offsets[0]} to {offsets[-1]} over {len(values)} values')
+
+    def check(self, bundles: int) -> None:
+        """Hold the whole table to what the writer gives every table: a lookup in one that is not so can miss a key.
+
+        Args:
+            bundles: The bundles in the store, which every record number is below.
+
+        Raises:
+            ValueError: If the keys do not ascend, a key is empty or has no record, or a record number is too high.
+        """
+        if not _ascends(self._key_offsets) or not _ascends(self._record_offsets):
+            raise ValueError(f'{self.kind}: an offset does not ascend')
+        if not _ascends(self._keys[start:end] for start, end in itertools.pairwise(self._key_offsets)):
+            raise ValueError(f'{self.kind}: the keys do not ascend')
+        if max(self._records, default=0) >= max(bundles, 1):
+            raise ValueError(f'{self.kind}: a record number is not below {bundles}')
 
     def __len__(self) -> int:
         return len(self._key_offsets) - 1
