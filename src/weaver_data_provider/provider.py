@@ -5,11 +5,19 @@ slices of transcripts, proteins and the genome, symbol and accession crosswalks,
 identities. One provider serves one assembly; a resolver working across builds holds one per build.
 Every answer comes from the store's in-memory tables and one bundle read, or one indexed read of the
 genome.
+
+weaver can hide a read that fails. It raises what its provider raises as a `weaver.DataProviderError`, the
+class of "not in the reference data", and `g_to_c_all` leaves the transcript out of its answer. A caller for
+whom a failed read must not pass as an answer calls weaver inside `raising_failures`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import contextlib
+import contextvars
+import functools
+from collections.abc import Callable, Iterable, Iterator
+from typing import ParamSpec, TypeVar
 
 import weaver
 
@@ -32,6 +40,56 @@ _PUBLISHERS = frozenset(bundle_pb2.Publisher.values()) - {bundle_pb2.PUBLISHER_U
 # encodes, UniProt's, after all of these. The order keeps the answer stable as shards are stacked.
 _DIGEST_PREFERENCE = {bundle_pb2.PUBLISHER_REFSEQ: 0, bundle_pb2.PUBLISHER_ENSEMBL: 0, bundle_pb2.PUBLISHER_GENBANK: 1}
 _UNRANKED = len(_DIGEST_PREFERENCE)
+
+_Asked = ParamSpec('_Asked')
+_Answer = TypeVar('_Answer')
+
+# What providers raised since the innermost `raising_failures` began; None outside one.
+_failures: contextvars.ContextVar[list[BaseException] | None] = contextvars.ContextVar('_failures', default=None)
+
+
+@contextlib.contextmanager
+def raising_failures() -> Iterator[None]:
+    """Raise at the end of a block the first failure of a provider in it, whatever weaver made of that failure.
+
+    A failure is anything a `BundleProvider` raises but `weaver.DataProviderError`: a store or genome found
+    damaged, a read that `gs://` or the caller's `RangedFiles` raised for, an interrupt. It is raised as it was,
+    in place of the block's answer or of weaver's own error. A call after the block reads again.
+
+        with provider.raising_failures():
+            projections = mapper.g_to_c_all(variant, bundles)
+
+    Calls that other threads make are not covered; each enters a block of its own.
+    """
+    failures: list[BaseException] = []
+    token = _failures.set(failures)
+    try:
+        yield
+    except Exception:
+        if failures:
+            raise failures[0]  # noqa: B904 — its own cause stays, and weaver's error is its context
+        raise
+    finally:
+        _failures.reset(token)
+    if failures:
+        raise failures[0]
+
+
+def _noting_failures(ask: Callable[_Asked, _Answer]) -> Callable[_Asked, _Answer]:
+    """A method weaver calls, whose failure `raising_failures` learns of before weaver does."""
+
+    @functools.wraps(ask)
+    def asked(*args: _Asked.args, **kwargs: _Asked.kwargs) -> _Answer:
+        try:
+            return ask(*args, **kwargs)
+        except weaver.DataProviderError:
+            raise
+        except BaseException as failure:
+            if (failures := _failures.get()) is not None:
+                failures.append(failure)
+            raise
+
+    return asked
 
 
 def _kind_name(kind: str | weaver.IdentifierType) -> str:
@@ -112,6 +170,7 @@ class BundleProvider:
                     return bundle, transcript
         raise weaver.DataProviderError(f'{accession}: not in the reference data')
 
+    @_noting_failures
     def get_transcript(self, transcript_ac: str, reference_ac: str | None) -> weaver.TranscriptData:
         """The model on `reference_ac`, or on the first sequence it is placed on: a chromosome where there is one.
 
@@ -171,6 +230,7 @@ class BundleProvider:
         bundle, transcript = self._transcript(accession)
         return _sequence(bundle, transcript.sequence_digest)
 
+    @_noting_failures
     def get_seq(self, ac: str, start: int, end: int | None, kind: str | weaver.IdentifierType) -> str:
         """Residues over the 0-based half-open range, clipped to the sequence at both ends."""
         if ac in self._genome:
@@ -181,6 +241,7 @@ class BundleProvider:
         start = max(start, 0)
         return residues[start:].decode('ascii') if end is None or end < 0 else residues[start:end].decode('ascii')
 
+    @_noting_failures
     def get_symbol_accessions(
         self, symbol: str, source_kind: str, target_kind: str
     ) -> list[tuple[weaver.IdentifierType, str]]:
@@ -224,6 +285,7 @@ class BundleProvider:
             return [(weaver.IdentifierType.ProteinAccession, ac) for ac in dict.fromkeys(proteins)]
         return []
 
+    @_noting_failures
     def get_identifier_type(self, identifier: str) -> weaver.IdentifierType:
         """What the store holds the identifier as; for one it does not hold, what its namespace says."""
         if identifier in self._genome or identifier.startswith(_GENOMIC):
@@ -236,6 +298,7 @@ class BundleProvider:
             return weaver.IdentifierType.GeneSymbol
         return weaver.IdentifierType.Unknown
 
+    @_noting_failures
     def get_transcripts_for_region(self, chrom: str, start: int, end: int) -> list[str]:
         """Versioned accessions of the listed transcripts placed over the 0-based closed interval, introns included.
 
@@ -259,6 +322,7 @@ class BundleProvider:
 
     # ---- refget ------------------------------------------------------------------------------------
 
+    @_noting_failures
     def get_refget_accession(self, ac: str) -> str | None:
         if ac in self._genome:
             return self._genome.digest(ac)
@@ -274,6 +338,7 @@ class BundleProvider:
             return None
         return transcript.sequence_digest
 
+    @_noting_failures
     def get_accession_for_refget(self, refget: str) -> str | None:
         """The accession carrying a digest: a chromosome first, then a reference publisher's, then GenBank's.
 

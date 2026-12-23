@@ -14,9 +14,13 @@ from typing import Protocol
 class RangedFiles(Protocol):
     """Reads of files by path, each path the root a store or a genome was opened at joined with a file's name.
 
-    A read gives exactly the bytes asked for or raises. What it raises reaches the caller of the look-up as it
-    is, so it must not be a `weaver.DataProviderError`: that is how the provider says that an accession is not
-    in the reference data.
+    A read gives exactly the bytes asked for or raises. What it raises reaches the caller of a store, a genome or
+    a provider as it is, so it must not be a `weaver.DataProviderError`: that is how the provider says that an
+    accession is not in the reference data.
+
+    weaver does not pass it on. A call of `weaver.VariantMapper` can raise a `weaver.DataProviderError` for a
+    read that failed, or answer without the transcript it was for. Inside `provider.raising_failures` the call
+    raises what the read raised.
 
     A file keeps its bytes for as long as a store or a genome is open over it. An implementation that can see a
     file replaced between two reads raises. A store or a genome shared between threads reads from all of them.
