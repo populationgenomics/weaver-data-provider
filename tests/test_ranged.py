@@ -8,6 +8,7 @@ NC_000099.1 from 100 to 211, 0-based, with the protein NP_000001.1; REV's is NM_
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import pathlib
 import struct
 import subprocess
@@ -242,6 +243,26 @@ def test_a_read_that_gives_other_bytes_at_any_step_is_an_error(
 
         with pytest.raises((store_mod.StoreError, genome_mod.GenomeError)):
             ask(_provider(built, _LocalFiles(change)))
+
+
+@_asked
+def test_a_failed_read_that_is_caught_on_the_way_is_raised_at_the_end_of_the_block(
+    built: testing.Reference, ask: _Ask
+) -> None:
+    last = _reads_of(built, ask) - 1
+
+    def fail(number: int, content: bytes) -> bytes:
+        if number == last:
+            raise ConnectionError('the last read failed')
+        return content
+
+    provider = _provider(built, _LocalFiles(fail))
+    with (
+        pytest.raises(ConnectionError, match='the last read failed'),
+        provider_mod.raising_failures(),
+        contextlib.suppress(ConnectionError),
+    ):
+        ask(provider)
 
 
 def _an_error(step: int, content: bytes) -> bytes:

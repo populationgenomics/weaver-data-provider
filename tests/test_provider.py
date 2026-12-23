@@ -670,12 +670,29 @@ def test_an_error_that_is_no_failure_passes_through_the_block(
         call(weaver.VariantMapper(provider))
 
 
-def test_a_failure_the_block_before_raised_is_not_raised_again_around_it(
+def test_an_absence_the_caller_has_dealt_with_is_not_raised_at_the_end_of_the_block(
+    provider: provider_mod.BundleProvider,
+) -> None:
+    with provider_mod.raising_failures():
+        with pytest.raises(weaver.DataProviderError):
+            provider.get_transcript('NM_000404.1', None)
+        assert provider.get_seq('NM_000001.1', 0, 4, 'transcript') == 'ACGT'
+
+
+def test_a_block_inside_another_raises_its_own_failure_and_leaves_the_outer_one_to_go_on(
     two_genes: tuple[store_mod.BundleStore, genome_mod.Genome], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = provider_mod.BundleProvider(*two_genes)
-    _failing_for(two_genes[0], monkeypatch, 'NM_000009.1', ConnectionError('reset'))
-    with provider_mod.raising_failures():
-        with pytest.raises(ConnectionError), provider_mod.raising_failures():
-            weaver.VariantMapper(provider).g_to_c_all(_ON_BOTH, provider)
-        assert provider.get_seq('NM_000001.1', 0, 4, 'transcript') == 'ACGT'
+    mapper = weaver.VariantMapper(provider)
+
+    def outer_block() -> None:
+        with provider_mod.raising_failures():
+            with monkeypatch.context() as inner:
+                _failing_for(two_genes[0], inner, 'NM_000009.1', ConnectionError('of the inner block'))
+                with pytest.raises(ConnectionError, match='of the inner block'), provider_mod.raising_failures():
+                    mapper.g_to_c_all(_ON_BOTH, provider)
+            _failing_for(two_genes[0], monkeypatch, 'NM_000009.1', ConnectionError('of the outer block'))
+            mapper.g_to_c_all(_ON_BOTH, provider)
+
+    with pytest.raises(ConnectionError, match='of the outer block'):
+        outer_block()
