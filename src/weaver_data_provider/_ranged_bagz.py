@@ -98,12 +98,9 @@ class RangedFile:
             stated = zstandard.frame_content_size(stored)
             if not 0 <= stated <= _LARGEST_RECORD:
                 raise self._error(f'{self._path}: record {index} states no size a record can have ({stated})')
-            record = zstandard.ZstdDecompressor().decompress(stored, allow_extra_data=False)
+            return zstandard.ZstdDecompressor().decompress(stored, allow_extra_data=False)
         except (zstandard.ZstdError, MemoryError) as error:
             raise self._error(f'{self._path}: record {index} is not one whole zstd frame ({error})') from error
-        if len(record) != stated:
-            raise self._error(f'{self._path}: record {index} holds {len(record)} bytes and states {stated}')
-        return record
 
     def read_indices(self, indices: Sequence[int]) -> list[bytes]:
         """The records at these indices, in their order; neighbouring records are one read."""

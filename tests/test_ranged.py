@@ -357,6 +357,8 @@ def test_an_interval_table_whose_arrays_are_cut_is_refused(built: testing.Refere
         # the header of a frame that states 2^40 bytes, and no block after it
         pytest.param(bytes.fromhex('28b52ffde0') + (1 << 40).to_bytes(8, 'little'), 'states no size', id='too large'),
         pytest.param(zstandard.ZstdCompressor().compress(b'ACGT') * 2, 'not one whole zstd frame', id='two frames'),
+        # a frame of one raw block of four bytes, whose header states five
+        pytest.param(bytes.fromhex('28b52ffd2005210000') + b'ACGT', 'not one whole zstd frame', id='a size misstated'),
     ],
 )
 def test_a_record_that_is_not_one_sized_frame_is_refused(tmp_path: pathlib.Path, stored: bytes, refusal: str) -> None:
@@ -364,6 +366,36 @@ def test_a_record_that_is_not_one_sized_frame_is_refused(tmp_path: pathlib.Path,
     path.write_bytes(stored + len(stored).to_bytes(8, 'little'))
     with pytest.raises(ValueError, match=refusal):
         _files.read_record(str(path), _LocalFiles())
+
+
+@pytest.mark.parametrize(
+    'content',
+    [
+        pytest.param(b'abc', id='shorter than one offset'),
+        pytest.param(b'x' * 16 + (99).to_bytes(8, 'little'), id='offsets past the end'),
+        pytest.param(b'x' * 9 + (4).to_bytes(8, 'little'), id='a fraction of an offset'),
+        pytest.param(b'x' * 10 + (12).to_bytes(8, 'little') + (10).to_bytes(8, 'little'), id='a record ending early'),
+    ],
+)
+def test_a_file_that_is_not_bagz_is_refused(tmp_path: pathlib.Path, content: bytes) -> None:
+    path = tmp_path / 'one.bagz'
+    path.write_bytes(content)
+    with pytest.raises(ValueError, match='not a bagz file'):
+        _files.read_record(str(path), _LocalFiles())
+
+
+def test_a_catalogue_stating_blocks_of_no_bases_is_refused(small_blocks: pathlib.Path) -> None:
+    catalogue = genome_mod.read_catalogue(str(small_blocks))
+    catalogue.block_size = 0
+    _rewrite(small_blocks / genome_mod.CATALOGUE, [catalogue.SerializeToString()])
+    with pytest.raises(genome_mod.GenomeError, match='states blocks of 0 bases'):
+        genome_mod.Genome(str(small_blocks), files=_LocalFiles())
+
+
+def test_a_record_number_past_the_shards_is_refused(built: testing.Reference) -> None:
+    store = store_mod.BundleStore(built.store.root, files=_LocalFiles())
+    with pytest.raises(store_mod.StoreError, match='record 2 asked of shards holding 2'):
+        store.bundles([2])
 
 
 # ---- digests ---------------------------------------------------------------------------------------
