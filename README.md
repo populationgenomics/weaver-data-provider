@@ -34,16 +34,20 @@ projects' buckets, so the format only grows.
 
 ## Installing
 
-`pip install hgvs-weaver-data` reads a store on local disk; the module is `weaver_data_provider`. Two extras:
+`pip install hgvs-weaver-data` reads a store on local disk; the module is `weaver_data_provider`. Three extras:
 
 - `hgvs-weaver-data[gcs]` reads a store or genome under a `gs://` prefix (bagz's GCS backend and the Google Cloud
   Storage client).
+- `hgvs-weaver-data[ranged]` reads a store or genome through file access that the caller supplies: `BundleStore` and
+  `Genome` take a [`RangedFiles`](src/weaver_data_provider/ranged.py), which reads the end of a file and an exact span
+  of one. zstandard decodes the records.
 - `hgvs-weaver-data[build]` is `weaver-data-build`: pysam for NCBI's alignment BAMs, protovalidate for the schema check
   on every record written.
 
 ## Platforms
 
 bagz publishes wheels for Linux x86_64 and macOS arm64; anywhere else, installing this package builds bagz from source.
+A reader over `RangedFiles` never imports bagz, so an environment that only reads that way can be installed without it.
 
 ## Development
 

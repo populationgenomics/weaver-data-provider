@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+from collections.abc import Callable
 
 import pytest
 import weaver
@@ -572,3 +573,126 @@ def test_a_provider_listing_no_defined_publisher_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match='listed_publishers'):
         provider_mod.BundleProvider(built.store, built.genome, listed_publishers=publishers)
+
+
+# ---- failures weaver hides ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_genes(built: testing.Reference, tmp_path: pathlib.Path) -> tuple[store_mod.BundleStore, genome_mod.Genome]:
+    """The reference set with FWD's gene a second time, its transcript NM_000009.1 in a bundle of its own."""
+    (forward, reverse), *_ = testing.bundles()
+    second = bundle_pb2.GeneBundle()
+    second.CopyFrom(forward)
+    second.gene.symbol = 'FWDTWO'
+    second.transcripts[0].accession = 'NM_000009'
+    second.transcripts[0].protein_accession = second.proteins[0].accession = 'NP_000009'
+    second.proteins[0].transcript_accession = 'NM_000009'
+    source = tmp_path / 'two.txt'
+    source.write_text('synthetic', 'utf-8')
+    shard = store_build.write_shard(
+        [forward, reverse, second], tmp_path / 'two-shards', release='TWO', inputs=[('annotation', source)]
+    )
+    store_build.write_index(tmp_path / 'two', [shard], assembly=testing.ASSEMBLY)
+    return store_mod.BundleStore(str(tmp_path / 'two')), built.genome
+
+
+def _failing_for(
+    store: store_mod.BundleStore, monkeypatch: pytest.MonkeyPatch, accession: str, failure: BaseException
+) -> None:
+    read = store.by_accession
+
+    def by_accession(asked: str) -> list[bundle_pb2.GeneBundle]:
+        if asked == accession:
+            raise failure
+        return read(asked)
+
+    monkeypatch.setattr(store, 'by_accession', by_accession)
+
+
+_ON_BOTH = weaver.parse(f'{testing.CHROM}:g.105A>G')
+
+
+@pytest.mark.parametrize(
+    'failure', [ConnectionError('reset'), store_mod.StoreError('damaged'), MemoryError(), KeyboardInterrupt()], ids=repr
+)
+def test_a_failure_weaver_answers_without_is_raised_at_the_end_of_the_block(
+    two_genes: tuple[store_mod.BundleStore, genome_mod.Genome], monkeypatch: pytest.MonkeyPatch, failure: BaseException
+) -> None:
+    provider = provider_mod.BundleProvider(*two_genes)
+    mapper = weaver.VariantMapper(provider, refget=provider)
+    with provider_mod.raising_failures():
+        both = [found.format() for found in mapper.g_to_c_all(_ON_BOTH, provider)]
+    assert both == ['NM_000001.1:c.2A>G', 'NM_000009.1:c.2A>G']
+
+    with monkeypatch.context() as failing:
+        _failing_for(two_genes[0], failing, 'NM_000009.1', failure)
+        with pytest.raises(type(failure)) as raised, provider_mod.raising_failures():
+            mapper.g_to_c_all(_ON_BOTH, provider)
+        assert raised.value is failure
+
+    with provider_mod.raising_failures():
+        assert [found.format() for found in mapper.g_to_c_all(_ON_BOTH, provider)] == both
+
+
+def test_a_failure_weaver_raises_as_its_own_error_is_raised_as_it_was(
+    two_genes: tuple[store_mod.BundleStore, genome_mod.Genome], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = provider_mod.BundleProvider(*two_genes)
+    _failing_for(two_genes[0], monkeypatch, 'NM_000001.1', ConnectionError('reset'))
+    with pytest.raises(ConnectionError, match=r'^reset$'), provider_mod.raising_failures():
+        weaver.VariantMapper(provider).normalize_variant(weaver.parse('NM_000001.1:c.2A>G'))
+
+
+def _raise_an_error_of_the_callers() -> None:
+    raise LookupError('of the caller')
+
+
+@pytest.mark.parametrize(
+    ('call', 'error', 'message'),
+    [
+        pytest.param(
+            lambda mapper: mapper.normalize_variant(weaver.parse('NM_000404.1:c.2A>G')),
+            weaver.DataProviderError,
+            'not in the reference data',
+            id='an absent transcript',
+        ),
+        pytest.param(lambda _: _raise_an_error_of_the_callers(), LookupError, 'of the caller', id="the caller's error"),
+    ],
+)
+def test_an_error_that_is_no_failure_passes_through_the_block(
+    provider: provider_mod.BundleProvider,
+    call: Callable[[weaver.VariantMapper], object],
+    error: type[Exception],
+    message: str,
+) -> None:
+    with pytest.raises(error, match=message), provider_mod.raising_failures():
+        call(weaver.VariantMapper(provider))
+
+
+def test_an_absence_the_caller_has_dealt_with_is_not_raised_at_the_end_of_the_block(
+    provider: provider_mod.BundleProvider,
+) -> None:
+    with provider_mod.raising_failures():
+        with pytest.raises(weaver.DataProviderError):
+            provider.get_transcript('NM_000404.1', None)
+        assert provider.get_seq('NM_000001.1', 0, 4, 'transcript') == 'ACGT'
+
+
+def test_a_block_inside_another_raises_its_own_failure_and_leaves_the_outer_one_to_go_on(
+    two_genes: tuple[store_mod.BundleStore, genome_mod.Genome], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = provider_mod.BundleProvider(*two_genes)
+    mapper = weaver.VariantMapper(provider)
+
+    def outer_block() -> None:
+        with provider_mod.raising_failures():
+            with monkeypatch.context() as inner:
+                _failing_for(two_genes[0], inner, 'NM_000009.1', ConnectionError('of the inner block'))
+                with pytest.raises(ConnectionError, match='of the inner block'), provider_mod.raising_failures():
+                    mapper.g_to_c_all(_ON_BOTH, provider)
+            _failing_for(two_genes[0], monkeypatch, 'NM_000009.1', ConnectionError('of the outer block'))
+            mapper.g_to_c_all(_ON_BOTH, provider)
+
+    with pytest.raises(ConnectionError, match='of the outer block'):
+        outer_block()

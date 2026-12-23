@@ -19,7 +19,7 @@ from collections.abc import Iterable, Sequence
 import bagz
 
 import weaver_data_provider
-from weaver_data_provider import _files, build, keytable, refget
+from weaver_data_provider import _files, build, keytable
 from weaver_data_provider import store as store_mod
 from weaver_data_provider.v1 import bundle_pb2, index_pb2, store_pb2
 
@@ -177,12 +177,10 @@ def _index_bundle(
     assembly: bundle_pb2.Assembly,
 ) -> None:
     """Key one bundle under its symbols, accessions, proteins and digests, and place its alignments."""
-    gene = bundle.gene
-    for name in (gene.symbol, *gene.previous_symbols, *gene.alias_symbols):
-        if key := store_mod.symbol_key(name):
-            tables[store_mod.SYMBOL].add(key.encode('ascii'), [record])
+    for kind, table in tables.items():
+        for key in store_mod._index_keys(kind, bundle):
+            table.add(key, [record])
     for transcript in bundle.transcripts:
-        tables[store_mod.ACCESSION].add(f'{transcript.accession}.{transcript.version}'.encode('ascii'), [record])
         for alignment in transcript.alignments:
             if alignment.assembly != assembly:
                 name = bundle_pb2.Assembly.Name
@@ -190,13 +188,7 @@ def _index_bundle(
                     f'{transcript.accession}.{transcript.version}: aligned on '
                     f'{name(alignment.assembly)} in a store on {name(assembly)}'
                 )
-            span_start = min(e.genome_start for e in alignment.exons)
-            span_end = max(e.genome_end_inclusive for e in alignment.exons)
-            intervals[alignment.chromosome].append((span_start, span_end, record))
-    for protein in bundle.proteins:
-        tables[store_mod.PROTEIN].add(f'{protein.accession}.{protein.version}'.encode('ascii'), [record])
-    for sequence in bundle.sequences:
-        tables[store_mod.DIGEST].add(refget.raw(sequence.digest), [record])
+            intervals[alignment.chromosome].append((*store_mod._placed_span(alignment), record))
 
 
 def _write_tables(

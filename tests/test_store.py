@@ -7,6 +7,7 @@ import dataclasses
 import pathlib
 import sys
 import types
+from collections.abc import Sequence
 from unittest import mock
 
 import bagz
@@ -223,14 +224,14 @@ def test_interval_lookup_finds_every_placement_it_touches(written: store.BundleS
 class _CountingReads:
     """Stands in for a store's bundle reader, recording the record numbers each batch read asks for."""
 
-    def __init__(self, reader: bagz.Reader) -> None:
+    def __init__(self, reader: _files.Records) -> None:
         self._reader = reader
         self.batches: list[list[int]] = []
 
     def __len__(self) -> int:
         return len(self._reader)
 
-    def read_indices(self, records: list[int]) -> list[bytes]:
+    def read_indices(self, records: Sequence[int]) -> Sequence[bytes]:
         self.batches.append(list(records))
         return self._reader.read_indices(records)
 

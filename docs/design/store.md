@@ -201,15 +201,47 @@ and not a million small objects. What that buys:
 
 The cost is a fixed price at open: about 13 MB of tables read in roughly a tenth of a second for a GRCh38 RefSeq store,
 and tens of megabytes resident after. For a process that answers thousands of names that is the right trade; for one
-that answers a single name and exits, it is not. A service could sit in front of the store later — the reader is the
-seam where one would go — but the data is static per release and small, so a service now would be one more deployment
-between a caller and files it can read.
+that answers a single name and exits, it is not. An open over a caller's own file access, described below, therefore
+reads each table when a lookup first needs it. A service could sit in front of the store later — the reader is the seam
+where one would go — but the data is static per release and small, so a service now would be one more deployment between
+a caller and files it can read.
 
 **The manifest is the store's identity.** It is written last, so its presence marks a complete store, and it records the
 format version, the assembly, the shards in order, and a digest of every shard and index file. A reader checks each file
 against it at open and refuses a mismatch, so an index rebuilt in place and interrupted, or a shard rewritten under an
 index, fails loudly instead of answering the wrong gene. Object stores report these digests in metadata, so on `gs://`
 the check is a metadata read, not a download.
+
+**A caller can supply the file access itself.** bagz reaches a local path and `gs://`. A process that can reach its
+files only another way, say through a proxy that serves byte ranges over HTTP, hands the reader
+[`RangedFiles`](../../src/weaver_data_provider/ranged.py): the end of a file, an exact span of one, and the crc32c its
+storage records, if it knows one. The lookups are the same code for both. Underneath them, the records of a bagz file
+come either from bagz or from a small reader that finds a record by the end offsets at the tail of the file.
+
+Such a process is often short-lived and pays for every request, so three things differ from an open through bagz:
+
+- The open reads the manifest alone. The key tables are read one at a time, in the file's order, up to the first that a
+  lookup needs. On a GRCh38 RefSeq store this leaves out the digest table, which is 70% of the key file and serves
+  refget lookups only.
+- A table that arrives late can fail late. A read that fails is raised by the lookup that made it, and no table is kept
+  until it has been read and checked whole, so a failure is never answered as a key the store does not hold.
+- Where the access knows no crc32c, no file is checked whole. Each bundle is then held to the refget digests it states
+  for its sequences, and to the key or placement it was found by. A table is held to its structure: offsets that fit its
+  arrays, keys and interval starts in order, record numbers the store has. A table that fails is an error for every
+  lookup that needs it.
+
+Two kinds of damage get past these checks, and only a file's crc32c shows them. A block of the genome is held to its
+length, so other bases in their place are served. And a table can be wrong and well formed: if one letter of a key
+changes and the key still sorts between its neighbours, the store answers that it does not hold the original. A caller
+whose access states no crc32c compares the files with the digests in the manifest and the catalogue itself.
+
+**A failed read can disappear inside weaver.** weaver turns whatever its provider raises into a `DataProviderError`,
+which is also its error for an accession that is not in the reference data, and `g_to_c_all`, which projects a variant
+onto every transcript over it, leaves out a transcript it could not read. One dropped connection then looks like one
+transcript fewer. The provider sees each failure before weaver does, so `raising_failures` in
+[`provider.py`](../../src/weaver_data_provider/provider.py) wraps a call of weaver and raises the first failure at its
+end. It covers one block and keeps nothing afterwards, because a service that runs for weeks should outlive one lost
+connection. A `gs://` read has the same property and the same remedy.
 
 **A reader opens a range of format versions, and the range narrows only in a major release.** A store is stamped with
 the lowest version that reads it correctly, never below the oldest the builder's own package supports; a reader opens
