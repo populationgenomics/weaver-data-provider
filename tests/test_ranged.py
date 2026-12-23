@@ -292,6 +292,23 @@ def test_a_shard_of_another_number_of_records_is_refused(built: testing.Referenc
         store.by_symbol('FWD')
 
 
+@pytest.mark.parametrize(
+    ('block', 'refusal'),
+    [
+        pytest.param(b'ACGT' * 15, 'block 2 holds 60 bases, not the 64 of NC_000099.1', id='too few bases'),
+        pytest.param(b'\xff' * 64, 'block 2 holds bytes that are not bases', id='bytes that are not bases'),
+    ],
+)
+def test_a_block_that_is_not_the_bases_recorded_is_refused(
+    small_blocks: pathlib.Path, block: bytes, refusal: str
+) -> None:
+    path = small_blocks / genome_mod.BLOCKS
+    blocks = [bytes(raw) for raw in bagz.Reader(str(path))]
+    _rewrite(path, [*blocks[:2], block, *blocks[3:]])
+    with pytest.raises(genome_mod.GenomeError, match=refusal):
+        genome_mod.Genome(str(small_blocks), files=_LocalFiles()).fetch(testing.CHROM, 100, 200)
+
+
 def test_a_missing_key_table_is_an_error_and_not_an_absence(built: testing.Reference) -> None:
     path = pathlib.Path(built.store.root) / store_mod.KEYS
     _rewrite(path, [bytes(raw) for raw in bagz.Reader(str(path))][:3])

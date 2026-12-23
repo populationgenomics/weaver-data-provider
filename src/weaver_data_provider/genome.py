@@ -129,8 +129,12 @@ class Genome:
             out = []
             for record, raw in zip(records, self._blocks.read_indices(records), strict=True):
                 due = min(self.block_size, length - (record - first) * self.block_size)
-                if len(raw) != due or not raw.isascii():
-                    raise GenomeError(f'{self.root}: block {record} is not the {due} bases of {name} it is recorded as')
+                if len(raw) != due:
+                    raise GenomeError(
+                        f'{self.root}: block {record} holds {len(raw)} bases, not the {due} of {name} recorded'
+                    )
+                if not raw.isascii():
+                    raise GenomeError(f'{self.root}: block {record} holds bytes that are not bases')
                 out.append(bytes(raw).upper())
             return out
 
