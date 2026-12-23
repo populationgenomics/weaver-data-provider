@@ -14,6 +14,7 @@ from collections.abc import Iterable
 import weaver
 
 from weaver_data_provider import genome as genome_mod
+from weaver_data_provider import refget as refget_mod
 from weaver_data_provider import store as store_mod
 from weaver_data_provider.v1 import bundle_pb2
 
@@ -285,9 +286,10 @@ class BundleProvider:
         if chromosome is not None:
             return chromosome
         try:
-            holding = self._store.by_digest(refget)
+            refget_mod.raw(refget)
         except ValueError:  # not a well-formed digest
             return None
+        holding = self._store.by_digest(refget)
         found: list[tuple[int, str]] = []
         for bundle in holding:
             publishers = {(t.accession, t.version): t.publisher for t in bundle.transcripts}

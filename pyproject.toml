@@ -22,6 +22,9 @@ dependencies = [
 [project.optional-dependencies]
 # Reading a store or genome under a `gs://` prefix: bagz's GCS backend, which brings google-cloud-storage.
 gcs = ["bagz[gcs]>=0.3.8"]
+# Reading a store or genome through a caller's own file access (`weaver_data_provider.ranged`): the decoder of a
+# record, which bagz has compiled in.
+ranged = ["zstandard>=0.23"]
 # The builder: NCBI's alignment BAMs are read with pysam, and every record written is checked against
 # the protos' buf.validate constraints.
 build = ["pysam>=0.23", "protovalidate>=1.2"]

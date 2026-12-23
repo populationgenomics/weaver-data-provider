@@ -1,4 +1,7 @@
-"""Paths, single-record files and object digests, on local disk or `gs://`, through bagz where possible.
+"""Opening a store's or genome's files: a path or `gs://` through bagz, or through a caller's `RangedFiles`.
+
+Whichever way a file is reached, the readers see its records by index. bagz is imported where a path is
+opened or written and not before, so a reader over `RangedFiles` runs where bagz has no wheel.
 
 Metadata files (a store's manifest, a genome's catalogue) are single-record bagz files so they are read
 through the same GCS client as the bundles themselves. Only a data file's digest (a shard, a genome's
@@ -14,16 +17,28 @@ import functools
 import hashlib
 import pathlib
 import posixpath
-from collections.abc import Callable, Iterator
-from typing import TYPE_CHECKING
+import types
+from collections.abc import Callable, Iterator, Sequence
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
-import bagz
 import google_crc32c
+from google.protobuf import message as protobuf_message
+
+from weaver_data_provider import ranged
 
 if TYPE_CHECKING:  # the client doubles the package's import time, and only gs:// paths use it
     from google.cloud import storage
 
-_ZSTD = bagz.Writer.Options(compression=bagz.CompressionZstd())
+_OFFSET_BYTES = 8  # of one record's end offset in a bagz file
+_Message = TypeVar('_Message', bound=protobuf_message.Message)
+
+
+class Records(Protocol):
+    """Records by index, of one file or of several as one sequence: what a `bagz.Reader` is."""
+
+    def __len__(self) -> int: ...
+
+    def read_indices(self, indices: Sequence[int], /) -> Sequence[bytes]: ...
 
 
 def join(root: str, *parts: str) -> str:
@@ -64,21 +79,90 @@ def check_readable(path: str) -> None:
         raise ImportError(f"{path}: reading gs:// needs the gcs extra: pip install 'hgvs-weaver-data[gcs]'") from error
 
 
-def read_record(path: str) -> bytes:
+def _bagz() -> types.ModuleType:
+    import bagz  # imported on first use, for the reason the module gives
+
+    return bagz
+
+
+def _ranged_bagz() -> types.ModuleType:
+    try:
+        from weaver_data_provider import _ranged_bagz  # imported on first use: zstandard comes with an extra
+    except ImportError as error:
+        raise ImportError("RangedFiles needs the ranged extra: pip install 'hgvs-weaver-data[ranged]'") from error
+    return _ranged_bagz
+
+
+def open_file(
+    path: str,
+    files: ranged.RangedFiles | None = None,
+    error: type[ValueError] = ValueError,
+    *,
+    first_read_records: int | None = None,
+) -> Records:
+    """One file's records.
+
+    Args:
+        path: The file.
+        files: The caller's access to it; None opens the path through bagz.
+        error: Raised by a read through `files` that shows the file cut short or not a bagz file.
+        first_read_records: Size the first read through `files` for the end offsets of this many records,
+            where a file larger than its first read is known to hold about as many.
+    """
+    if files is None:
+        check_readable(path)
+        return _bagz().Reader(path)
+    if first_read_records is None:
+        return _ranged_bagz().RangedFile(files, path, error=error)
+    return _ranged_bagz().RangedFile(files, path, error=error, first_read=first_read_records * _OFFSET_BYTES)
+
+
+def open_counted(
+    counted: Sequence[tuple[str, int]], files: ranged.RangedFiles | None, error: type[ValueError]
+) -> Records:
+    """The records of several files as one sequence, each file given with the number recorded for it.
+
+    Through bagz the caller compares the number held with the numbers recorded. Through `files` nothing is
+    read here, and the first read of a file that holds another number raises `error`.
+    """
+    if files is None:
+        bagz = _bagz()
+        # Record limits in memory: a record is then one request, not a limits read and a data read.
+        options = bagz.Reader.Options(limits_storage=bagz.LimitsStorage.IN_MEMORY)
+        return bagz.Reader(','.join(path for path, _ in counted), options)
+    reader = _ranged_bagz()
+    return reader.RangedShards(
+        [reader.RangedFile(files, path, error=error, records=records) for path, records in counted], error=error
+    )
+
+
+def read_record(path: str, files: ranged.RangedFiles | None = None, error: type[ValueError] = ValueError) -> bytes:
     """The only record of a single-record bagz file.
 
     Raises:
-        ValueError: If the file holds other than exactly one record.
+        ValueError: `error`, if the file holds other than exactly one record.
     """
-    check_readable(path)
-    reader = bagz.Reader(path)
-    if len(reader) != 1:
-        raise ValueError(f'{path}: expected exactly one record, found {len(reader)}')
-    return bytes(reader[0])
+    records = open_file(path, files, error)
+    if len(records) != 1:
+        raise error(f'{path}: expected exactly one record, found {len(records)}')
+    return bytes(records.read_indices([0])[0])
+
+
+def parse(kind: type[_Message], raw: bytes, path: str, error: type[ValueError]) -> _Message:
+    """The message that a record of `path` is.
+
+    Raises:
+        ValueError: `error`, if it is no such message.
+    """
+    try:
+        return kind.FromString(raw)
+    except protobuf_message.DecodeError as undecodable:
+        raise error(f'{path}: a record is not a {kind.DESCRIPTOR.name} ({undecodable})') from undecodable
 
 
 def write_record(path: pathlib.Path, data: bytes) -> None:
-    with bagz.Writer(str(path), _ZSTD) as writer:
+    bagz = _bagz()
+    with bagz.Writer(str(path), bagz.Writer.Options(compression=bagz.CompressionZstd())) as writer:
         writer.write(data)
 
 
@@ -140,3 +224,10 @@ def crc32c_reader(root: str, storage_client: storage.Client | None) -> Iterator[
 
         with contextlib.closing(storage.Client()) as client:
             yield functools.partial(_crc32c_of_object, client=client)
+
+
+def digests(
+    root: str, storage_client: storage.Client | None, files: ranged.RangedFiles | None
+) -> contextlib.AbstractContextManager[Callable[[str], str | None]]:
+    """`crc32c_reader`, or the caller's own function, which answers None for a file whose digest it does not know."""
+    return crc32c_reader(root, storage_client) if files is None else contextlib.nullcontext(files.crc32c)
